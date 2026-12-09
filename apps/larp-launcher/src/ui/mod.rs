@@ -63,7 +63,7 @@ pub struct LauncherApp {
     pub updates_installing: bool, pub updates_installing_asset: Option<String>, pub updates_progress: Option<UpdateProgress>,
     pub updates_last_summary: Option<InstallSummary>, pub updates_install_error: Option<String>,
     updates_progress_rx: Option<Receiver<UpdateProgress>>, updates_install_rx: Option<Receiver<anyhow::Result<InstallSummary>>>,
-    gamepad: GamepadPoller, pub gamepad_connected: bool, pub toast: Option<Toast>,
+    gamepad: GamepadPoller, pub gamepad_connected: bool, gamepad_scroll_y: f32, pub toast: Option<Toast>,
 }
 
 impl LauncherApp {
@@ -94,7 +94,7 @@ impl LauncherApp {
             updates_releases: Vec::new(), updates_fetching: false, updates_fetch_error: None, updates_fetch_rx: None,
             updates_selected_assets: HashMap::new(), updates_os_filter: OsFilter::All, updates_gpu_filter: GpuFilter::All, updates_installing: false, updates_installing_asset: None,
             updates_progress: None, updates_last_summary: None, updates_install_error: None, updates_progress_rx: None, updates_install_rx: None,
-            gamepad: GamepadPoller::new(), gamepad_connected: false, toast: None,
+            gamepad: GamepadPoller::new(), gamepad_connected: false, gamepad_scroll_y: 0.0, toast: None,
         };
         app.start_cache_scan(); app.refresh_logs(); app.refresh_installed_version(); app.start_fetch_releases();
         app
@@ -267,18 +267,26 @@ impl LauncherApp {
 
         let active = self.launch_snapshot.running || self.pending_relaunch || self.cache_scanning || self.cache_op_busy
             || self.folder_pick_busy || self.tool_busy.is_some() || self.updates_fetching || self.updates_installing || self.updates_version_checking;
-        let delay = if self.active_tab == NavTab::Launch || (self.gamepad_connected && ctx.input(|i| i.focused)) { Duration::from_millis(50) }
+        let delay = if self.gamepad_connected && ctx.input(|i| i.focused) {
+            if self.gamepad_scroll_y.abs() > 0.01 { Duration::from_millis(16) } else { Duration::from_millis(33) }
+        } else if self.active_tab == NavTab::Launch { Duration::from_millis(50) }
             else if active { Duration::from_millis(90) } else if self.toast.is_some() { Duration::from_millis(250) } else { Duration::from_secs(2) };
         ctx.request_repaint_after(delay);
     }
 
-    fn poll_gamepad(&mut self, ctx: &egui::Context) {
-        if !ctx.input(|i| i.focused) || self.launch_snapshot.running { return; }
+    fn poll_gamepad_into_raw_input(&mut self, raw_input: &mut egui::RawInput) {
+        if !raw_input.focused || self.launch_snapshot.running {
+            self.gamepad_scroll_y = 0.0;
+            self.gamepad.reset();
+            return;
+        }
         let frame = self.gamepad.poll(Instant::now());
         self.gamepad_connected = frame.connected;
-        if !frame.connected { return; }
-        let mut events = Vec::new();
-        if frame.scroll_y.abs() > 0.01 { events.push(egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: Vec2::new(0.0, frame.scroll_y), modifiers: Modifiers::NONE }); }
+        if !frame.connected {
+            self.gamepad_scroll_y = 0.0;
+            return;
+        }
+        self.gamepad_scroll_y = frame.scroll_y;
         let modal_open = self.show_error_modal || self.show_rebuild_modal || self.show_restart_save_modal;
         for action in frame.actions {
             let key_ev = match action {
@@ -288,8 +296,10 @@ impl LauncherApp {
                     if self.active_tab == NavTab::Logs { self.refresh_logs(); }
                     None
                 }
-                GamepadAction::Up => Some((Key::Tab, Modifiers::SHIFT)), GamepadAction::Down => Some((Key::Tab, Modifiers::NONE)),
-                GamepadAction::Left => Some((Key::ArrowLeft, Modifiers::NONE)), GamepadAction::Right => Some((Key::ArrowRight, Modifiers::NONE)),
+                GamepadAction::Up => Some((Key::Tab, Modifiers::SHIFT)),
+                GamepadAction::Down => Some((Key::Tab, Modifiers::NONE)),
+                GamepadAction::Left => Some((Key::ArrowLeft, Modifiers::NONE)),
+                GamepadAction::Right => Some((Key::ArrowRight, Modifiers::NONE)),
                 GamepadAction::Confirm => Some((Key::Enter, Modifiers::NONE)),
                 GamepadAction::Back if modal_open => { self.show_error_modal = false; self.show_rebuild_modal = false; self.show_restart_save_modal = false; None }
                 GamepadAction::Back => Some((Key::Escape, Modifiers::NONE)),
@@ -297,9 +307,11 @@ impl LauncherApp {
                 GamepadAction::Play if !modal_open => { self.trigger_launch(); None }
                 GamepadAction::Save | GamepadAction::Play => None,
             };
-            if let Some((key, modifiers)) = key_ev { events.push(egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers }); }
+            if let Some((key, modifiers)) = key_ev {
+                raw_input.events.push(egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers });
+                raw_input.events.push(egui::Event::Key { key, physical_key: None, pressed: false, repeat: false, modifiers });
+            }
         }
-        if !events.is_empty() { ctx.input_mut(|i| i.events.extend(events)); }
     }
 
     fn show_top_header(&mut self, ctx: &egui::Context) {
@@ -419,6 +431,7 @@ impl LauncherApp {
                 p.rect_filled(rect, CornerRadius::same(2), theme::BG_CARD);
                 p.rect_filled(Rect::from_min_max(Pos2::new(rect.left(), rect.top() + 3.0), Pos2::new(rect.left() + 3.0, rect.bottom() - 3.0)), CornerRadius::ZERO, theme::ACCENT_PINK);
             } else if hovered { p.rect_filled(rect, CornerRadius::same(2), theme::BG_HOVER); }
+            if response.has_focus() { p.rect_stroke(rect, CornerRadius::same(2), stroke(2.0, theme::ACCENT_CYAN), egui::StrokeKind::Inside); }
             p.text(Pos2::new(rect.left() + 13.0, rect.center().y), Align2::LEFT_CENTER, tab.label(), FontId::new(if active { 13.5 } else { 13.0 }, FontFamily::Proportional), if active || hovered { theme::TEXT_PRIMARY } else { theme::TEXT_MUTED });
             if let Some((text, c)) = badge { p.text(Pos2::new(rect.right() - 8.0, rect.center().y), Align2::RIGHT_CENTER, text, FontId::new(11.0, FontFamily::Monospace), *c); }
         }
@@ -431,7 +444,7 @@ impl LauncherApp {
             .show(ctx, |ui| {
                 let top_y = ui.min_rect().top() - 10.0;
                 ui.painter().line_segment([Pos2::new(ui.min_rect().left() - 18.0, top_y), Pos2::new(ui.max_rect().right() + 18.0, top_y)], stroke(1.0, theme::BORDER));
-                if self.gamepad_connected { ui.horizontal(|ui| { ui.label(rt("PAD", 10.0, theme::ACCENT_CYAN).strong()); ui.label(rt("LB/RB Tabs · D-Pad Move · A Select · Y Save · Start Play", 10.5, theme::TEXT_DIM)); }); }
+                if self.gamepad_connected { ui.horizontal(|ui| { ui.label(rt("PAD", 10.0, theme::ACCENT_CYAN).strong()); ui.label(rt("LB/RB Tabs · D-Pad/L-Stick Move · R-Stick Scroll · A Select · B Back · Y Save · Start Play", 10.5, theme::TEXT_DIM)); }); }
                 ui.horizontal_centered(|ui| {
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 4.0;
@@ -543,11 +556,23 @@ impl LauncherApp {
 }
 
 impl eframe::App for LauncherApp {
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        ctx.style_mut(|s| {
+            if s.visuals.selection.stroke.width < 2.0 {
+                s.visuals.selection.stroke = stroke(2.0, theme::ACCENT_CYAN);
+            }
+        });
+        self.poll_gamepad_into_raw_input(raw_input);
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.poll_background(ctx); self.poll_gamepad(ctx);
+        self.poll_background(ctx);
         self.show_top_header(ctx); self.show_bottom_play_bar(ctx); self.show_sidebar(ctx);
         egui::CentralPanel::default().frame(Frame::new().fill(theme::BG_CANVAS).inner_margin(Margin::symmetric(20, 16))).show(ctx, |ui| {
             ScrollArea::vertical().id_salt(("main_scroll", self.active_tab as u8)).auto_shrink([false, false]).show(ui, |ui| {
+                if self.gamepad_scroll_y.abs() > 0.01 {
+                    ui.scroll_with_delta(Vec2::new(0.0, self.gamepad_scroll_y));
+                }
                 ui.set_width(ui.available_width());
                 match self.active_tab {
                     NavTab::Launch => launch::show(self, ui), NavTab::Graphics => graphics::show(self, ui), NavTab::Engine => engine::show(self, ui),
